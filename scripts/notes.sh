@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Prints a version's section of CHANGELOG.md, which becomes the notes of its release.
+# Keep every paragraph there on one line: GitHub shows line breaks in release notes.
 #
 #   scripts/notes.sh 0.2.0
 

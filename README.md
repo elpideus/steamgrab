@@ -8,7 +8,7 @@
 <p align="center">
   <a href="https://github.com/elpideus/steamgrab/releases/latest"><img src="https://img.shields.io/github/v/release/elpideus/steamgrab?label=release&color=F5B83D" alt="Latest release"></a>
   <a href="https://github.com/elpideus/steamgrab/actions/workflows/ci.yml"><img src="https://github.com/elpideus/steamgrab/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/elpideus/steamgrab?color=36B39B" alt="GNU General Public License v3"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-36B39B" alt="GNU General Public License v3"></a>
 </p>
 
 SteamGrab downloads the games you own on Steam into any folder you like: a second drive, another
