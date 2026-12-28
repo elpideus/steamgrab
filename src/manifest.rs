@@ -19,7 +19,7 @@ const MAX_CHUNK: u32 = 64 << 20;
 
 pub type Sha = [u8; 20];
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Manifest {
     pub depot: u32,
     pub gid: u64,

@@ -1,7 +1,7 @@
 //! Runs whole downloads against a fake content server inside the test process.
 
 use super::*;
-use crate::manifest::{Chunk, EXECUTABLE};
+use crate::manifest::EXECUTABLE;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
@@ -182,6 +182,7 @@ fn config(t: &Temp, c: &Cdn) -> Config {
         https: false,
         fold_case: true,
         only: Vec::new(),
+        others: Vec::new(),
     }
 }
 
@@ -356,4 +357,79 @@ fn links_stay_inside() {
     for bad in ["/etc/passwd", "../../x", "a/../../../x"] {
         assert!(link("lib/bad", bad).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn languages_share_what_they_have_in_common() {
+    let (t, c) = (Temp::new("languages"), Cdn::start());
+    let p: Vec<_> = (0..12).map(|i| blob(i + 500, 4000 + i as usize)).collect();
+    // The same names in every language, with a voice of its own in the middle of a pak.
+    let version = |id: u32, voice: u32, base: &[Vec<u8>]| {
+        let mut pak = base.to_vec();
+        pak.insert(3, blob(voice, 5000));
+        let names = [("Pak", 0, &pak[..]), ("Engine/run", EXECUTABLE, &base[4..6]), ("text", 0, &pak[3..4])];
+        [c.depot(id, &names)]
+    };
+    let (mut en, mut fr, mut de) = (version(1, 901, &p), version(2, 902, &p), version(3, 903, &p));
+    let dirs = ["english", "french", "german"].map(|l| t.0.join(l));
+    let cfg = |n: usize| Config {
+        dir: dirs[n].clone(),
+        others: dirs.iter().filter(|d| **d != dirs[n]).cloned().chain([t.0.clone()]).collect(),
+        ..config(&t, &c)
+    };
+    let go = |d: &mut [Depot], n: usize, verify: bool| {
+        let before = c.served.load(Relaxed);
+        let s = run(d, &Config { verify, ..cfg(n) }).map_err(|e| e.0).unwrap();
+        for f in &d[0].manifest.files {
+            let got = fs::read(dirs[n].join(&f.path)).unwrap();
+            assert!(got.len() as u64 == f.size && codec::sha1(&got) == f.sha, "{n}: {}", f.path);
+        }
+        (c.served.load(Relaxed) - before, s)
+    };
+    assert_eq!(go(&mut en, 0, false).0, 13);
+    let (served, s) = go(&mut fr, 1, false);
+    let common: usize = p.iter().chain(&p[4..6]).map(|p| p.len()).sum();
+    assert_eq!((served, s.copied, s.fetched > 5000), (1, common as u64, true));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(fs::metadata(dirs[1].join("Engine/run")).unwrap().permissions().mode() & 0o111 == 0o111);
+    }
+
+    // Damage in the other folders does not spread, and they stay as they are.
+    for d in &dirs[..2] {
+        let mut pak = fs::read(d.join("Pak")).unwrap();
+        pak[100] ^= 1;
+        fs::write(d.join("Pak"), pak).unwrap();
+    }
+    fs::remove_file(dirs[0].join("Engine/run")).unwrap();
+    fs::remove_file(dirs[1].join("Engine/run")).unwrap();
+    // The voice, the damaged chunk, and nothing twice: Pak still has what Engine/run lacks.
+    assert_eq!(go(&mut de, 2, false).0, 2);
+
+    // A repair takes the good copy next door.
+    let (served, s) = go(&mut en, 0, true);
+    assert_eq!((served, s.copied), (0, (p[0].len() + p[4].len() + p[5].len()) as u64));
+    assert_eq!(go(&mut fr, 1, true).0, 0);
+
+    // An update is only downloaded once.
+    let mut q = p.clone();
+    q[7] = blob(777, 6000);
+    q[4] = blob(778, 100);
+    let (mut en, mut fr) = (version(1, 901, &q), version(2, 902, &q));
+    assert_eq!(go(&mut en, 0, false).0, 2);
+    let (served, s) = go(&mut fr, 1, false);
+    assert_eq!((served, s.copied), (0, 6000 + 100 + 100));
+    let (served, s) = go(&mut fr, 1, false);
+    assert_eq!((served, s.copied + s.reused + s.written), (0, 0));
+
+    // Lists of unfinished downloads are not trusted, and an interrupted copy continues.
+    fs::rename(dirs[0].join(".steamgrab/1.manifest"), dirs[0].join(".steamgrab/1.old")).unwrap();
+    fs::remove_dir_all(&dirs[1]).unwrap();
+    fs::remove_dir_all(&dirs[2]).unwrap();
+    *c.mood.lock().unwrap() = Mood::Broken;
+    assert!(run(&mut fr, &cfg(1)).is_err());
+    *c.mood.lock().unwrap() = Mood::Healthy;
+    go(&mut en, 0, false);
+    assert_eq!(go(&mut fr, 1, false).0, 1);
 }

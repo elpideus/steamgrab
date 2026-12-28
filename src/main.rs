@@ -15,14 +15,17 @@ mod ui;
 mod update;
 mod zip;
 
-use app::{AppInfo, Choice, Chosen, DepotInfo, choose};
+use app::{AppInfo, Choice, Chosen, DepotInfo, choose, languages};
 use auth::Session;
-use cm::Cm;
-use download::{Config, Depot};
+use cm::{Ask, Cm};
+use download::{Config, Depot, Summary};
 use err::{Context, Error, Res};
 use manifest::Manifest;
 use pb::Fields;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, mpsc};
+use std::time::Duration;
 use ui::{size, style};
 
 const HELP: &str = "\
@@ -37,6 +40,7 @@ SteamGrab downloads your Steam games.
   steamgrab list [text]    show the games you own
   steamgrab info <game>    show the depots of a game without downloading
   steamgrab update         get the newest SteamGrab (with --check: only look for it)
+  steamgrab config [dir]   show the folder with your login, or move it
 
 Running a download again continues, repairs or updates it.
 
@@ -44,7 +48,7 @@ Options
   -o, --out <folder>     where to put the game (default: a folder with its name)
       --os <name>        windows, linux or macos (default: this system, else windows)
       --arch <32|64>     default: 64 if the game has it
-      --lang <name>      default: english
+      --lang <name,...>  default: english; several, or all, get a folder each
       --branch <name>    default: public
       --depot <id,...>   exactly these depots
       --manifest <id>    an older version; needs a single --depot
@@ -56,6 +60,7 @@ Options
       --cdn <host>       use this content server, for example a LAN cache
       --https            fetch chunks over HTTPS as well (they are verified either way)
       --offline          do not ask Steam which depots of a lua script fit together
+      --config <folder>  keep the settings here for this run, instead of the usual folder
   -h, --help / -V, --version
 ";
 
@@ -63,6 +68,8 @@ struct Args {
     words: Vec<String>,
     out: Option<PathBuf>,
     choice: Choice,
+    /// Lowercase names, or only "all".
+    langs: Vec<String>,
     branch: String,
     manifest: u64,
     only: Vec<String>,
@@ -74,12 +81,19 @@ struct Args {
     check: bool,
 }
 
+impl Args {
+    fn several_langs(&self) -> bool {
+        self.langs.len() > 1 || self.langs[0] == "all"
+    }
+}
+
 fn parse_args() -> Res<Args> {
     let choice = Choice { os: None, arch: None, lang: "english".into(), low_violence: false, all: false, depots: Vec::new() };
     let mut a = Args {
         words: Vec::new(),
         out: None,
         choice,
+        langs: vec!["english".into()],
         branch: "public".into(),
         manifest: 0,
         only: Vec::new(),
@@ -126,7 +140,21 @@ fn parse_args() -> Res<Args> {
                 }
                 a.choice.arch = Some(v);
             }
-            "--lang" => a.choice.lang = value()?.to_lowercase(),
+            "--lang" => {
+                a.langs.clear();
+                for l in value()?.to_lowercase().split(',').map(str::trim) {
+                    if !l.is_empty() && !a.langs.iter().any(|x| x == l) {
+                        a.langs.push(l.into());
+                    }
+                }
+                if a.langs.is_empty() {
+                    bail!("--lang takes a language such as french, several (french,german), or all");
+                }
+                if a.langs.iter().any(|l| l == "all") {
+                    a.langs = vec!["all".into()];
+                }
+            }
+            "--config" => sys::use_config(&value()?)?,
             "--branch" => a.branch = value()?,
             "--depot" => {
                 for id in value()?.split(',') {
@@ -150,6 +178,11 @@ fn parse_args() -> Res<Args> {
     if a.manifest != 0 && a.choice.depots.len() != 1 {
         bail!("--manifest needs exactly one --depot");
     }
+    if !a.several_langs() {
+        a.choice.lang = a.langs[0].clone();
+    } else if a.choice.all || !a.choice.depots.is_empty() {
+        bail!("--lang with several languages does not go with --all or --depot, which pick the depots themselves");
+    }
     Ok(a)
 }
 
@@ -168,6 +201,18 @@ fn real_main() -> Res {
     if args.check && !matches!(words[..], ["update" | "upgrade"]) {
         bail!("--check only goes with steamgrab update");
     }
+    if let Some(dir) = sys::lost_config()
+        && !matches!(words[..], [] | ["config", ..] | ["update" | "upgrade"])
+    {
+        let lost = format!(
+            "the folder with your settings is not there: {}\nPlug in its drive, or choose another one with steamgrab config",
+            dir.display()
+        );
+        if words[0] == "login" {
+            bail!("{lost}");
+        }
+        eprintln!("{} {lost}", style("33", "Note:"));
+    }
     match words[..] {
         [] => {
             print!("{HELP}");
@@ -177,6 +222,16 @@ fn real_main() -> Res {
         ["login", user] => auth::with_password(user),
         ["logout"] => Session::forget(),
         ["update" | "upgrade"] => update::run(args.check),
+        ["config"] => {
+            let Some(dir) = sys::config_dir() else { bail!("there is no home folder to keep settings in") };
+            ui::out(&dir.display().to_string());
+            Ok(())
+        }
+        ["config", dir] => {
+            eprintln!("{} Your settings are now in {}", style("1;32", "Done."), sys::move_config(dir)?.display());
+            Ok(())
+        }
+        ["config", ..] => bail!("steamgrab config takes one folder; put quotes around a name with spaces"),
         ["list", ..] => list(&words[1..].join(" ")),
         ["info", _, ..] => grab(&words[1..].join(" "), &args, true),
         _ => grab(&words.join(" "), &args, false),
@@ -351,7 +406,39 @@ fn grab(what: &str, args: &Args, only_info: bool) -> Res {
     // Later depots win when files overlap, and a low violence version exists to replace files.
     offers.sort_by_key(|o| o.info.is_low_violence());
     let infos: Vec<DepotInfo> = offers.iter().map(|o| o.info.clone()).collect();
-    let Chosen { skip, fold_case } = choose(&infos, &args.choice);
+    let mut notes = Vec::new();
+    let mut choice = args.choice.clone();
+    let offered = languages(&infos, &choice);
+    // One complete game per language: their depots often have different files of the same name.
+    let mut copies = Vec::new();
+    if args.several_langs() {
+        if info.depots.is_empty() {
+            bail!("only Steam knows which depot is for which language, and it was not asked or did not say");
+        }
+        match &offered[..] {
+            [] => notes.push(format!("{name} has no separate files for its languages, so this is a normal download.")),
+            [one] if args.langs[0] == "all" => {
+                notes.push(format!("{name} only has separate files for one language, {one}."));
+                choice.lang = one.clone();
+            }
+            all if args.langs[0] == "all" => copies = all.to_vec(),
+            all => {
+                if let Some(l) = args.langs.iter().find(|l| !all.contains(l)) {
+                    bail!("{name} has no separate files for {l:?}, only for: {}", all.join(", "));
+                }
+                copies = args.langs.clone();
+            }
+        }
+    }
+    let picks: Vec<Chosen> = match &copies[..] {
+        [] => vec![choose(&infos, &choice)],
+        all => all.iter().map(|l| choose(&infos, &Choice { lang: l.clone(), ..choice.clone() })).collect(),
+    };
+    let wanted = |i: usize| picks.iter().any(|p| p.skip[i].is_none());
+    if !(0..infos.len()).any(wanted) {
+        notes.clear();
+    }
+    let skip: Vec<Option<String>> = (0..infos.len()).map(|i| picks[0].skip[i].clone().filter(|_| !wanted(i))).collect();
     let say = |s: String| if only_info { ui::out(&s) } else { eprintln!("{s}") };
     say(format!("{} ({app})", style("1", &name)));
     for (o, why) in offers.iter().zip(&skip) {
@@ -366,70 +453,84 @@ fn grab(what: &str, args: &Args, only_info: bool) -> Res {
             None => say(line),
         }
     }
+    if !copies.is_empty() {
+        let picked = picks.iter().flat_map(|p| offers.iter().zip(&p.skip)).filter(|x| x.1.is_none());
+        let disk = size(picked.map(|x| x.0.size).sum());
+        notes.push(format!("{} languages, each a complete game in a folder of its own, up to {disk} together.", copies.len()));
+    }
     if only_info {
+        if offered.len() > 1 {
+            say(format!("Languages: {}", offered.join(", ")));
+        }
         if info.branches.len() > 1 {
             say(format!("Branches: {}", info.branches.join(", ")));
         }
+    }
+    notes.into_iter().for_each(&say);
+    if only_info {
         return Ok(());
     }
 
     // A server of the user's own only gets the chunks; manifests always come from Steam.
     let local_cdn = args.cdn.is_some() && offers.iter().zip(&skip).all(|(o, s)| s.is_some() || o.manifest.is_some());
     let steam = if local_cdn { Vec::new() } else { servers(app)? };
-    let mut depots = Vec::new();
-    let (mut missing, mut only_shared) = (0, true);
-    for (o, _) in offers.into_iter().zip(skip).filter(|x| x.1.is_none()) {
-        let id = o.info.id;
-        let made = match (o.key, o.manifest) {
-            (Some(key), Some(manifest)) => Ok(Depot { id, key, manifest }),
-            (key, _) => fetch_manifest(&mut cm, app, &o.info, key, o.gid, args, &steam),
-        };
-        match made {
-            Ok(d) => {
-                only_shared &= o.info.from != 0;
-                depots.push(d);
-            }
-            Err(e) => {
-                eprintln!("{} depot {id}: {}", style("33", "Skipped"), e.0);
+    let mut missing = 0;
+    let mut depots: Vec<Option<Depot>> = Vec::new();
+    for (got, i) in complete(&mut cm, app, offers, &skip, &args.branch, &steam)?.into_iter().zip(&infos) {
+        depots.push(match got {
+            Some(Ok(d)) => Some(d),
+            Some(Err(e)) => {
+                eprintln!("{} depot {}: {}", style("33", "Skipped"), i.id, e.0);
                 missing += 1;
+                None
             }
-        }
-    }
-    // Redistributables alone are no use without the game.
-    if depots.is_empty() || missing > 0 && only_shared {
-        bail!("there is nothing left to download");
+            None => None,
+        });
     }
     let fallback = [&info.dir, &name].map(|s| folder_name(s)).into_iter().find(|s| !s.is_empty()).unwrap_or(app.to_string());
     let dir = args.out.clone().unwrap_or_else(|| fallback.into());
-    let cfg = Config {
-        dir,
+    let places: Vec<PathBuf> = if copies.is_empty() { vec![dir.clone()] } else { copies.iter().map(|l| dir.join(l)).collect() };
+    let mut cfg = Config {
+        dir: PathBuf::new(),
         verify: args.verify,
         conns: args.jobs,
         servers: args.cdn.clone().map_or(steam, |h| vec![h]),
         https: args.https,
-        fold_case,
+        fold_case: picks[0].fold_case,
         only: args.only.clone(),
+        others: Vec::new(),
     };
-    let s = download::run(&mut depots, &cfg).map_err(|e| Error(format!("{}\nRun the same command again to continue.", e.0)))?;
-    if s.files == 0 && !args.only.is_empty() {
+    let (mut files, mut made) = (0, 0);
+    for (n, (place, pick)) in places.iter().zip(&picks).enumerate() {
+        let mine = || (0..infos.len()).filter(|&i| pick.skip[i].is_none());
+        let lacks = mine().any(|i| depots[i].is_none());
+        // Redistributables alone are no use without the game, and a language not without its files.
+        let usable = mine().any(|i| depots[i].is_some() && (!lacks || infos[i].from == 0));
+        let own = |i: usize| copies.get(n).is_some_and(|l| infos[i].is_for(l));
+        if !usable || mine().any(|i| depots[i].is_none() && own(i)) {
+            continue;
+        }
+        if let Some(l) = copies.get(n) {
+            eprintln!("\n{} ({} of {})", style("1", l), n + 1, copies.len());
+        }
+        let last = n + 1 == places.len();
+        let mut set: Vec<Depot> = mine().filter_map(|i| if last { depots[i].take() } else { depots[i].clone() }).collect();
+        cfg.dir = place.clone();
+        cfg.others = offered.iter().map(|l| dir.join(l)).chain([dir.clone()]).filter(|d| d != place).collect();
+        let s = download::run(&mut set, &cfg).map_err(|e| Error(format!("{}\nRun the same command again to continue.", e.0)))?;
+        (files, made) = (files + s.files, made + 1);
+        if s.files > 0 {
+            report(&s, place);
+        }
+    }
+    if made == 0 {
+        bail!("there is nothing left to download");
+    }
+    if files == 0 && !args.only.is_empty() {
         bail!("no file matches --only");
     }
-    let secs = s.time.as_secs_f64();
-    let shown = std::path::absolute(&cfg.dir).unwrap_or(cfg.dir);
-    if s.written + s.reused == 0 && s.removed == 0 {
-        eprintln!("{} {} files are up to date in {}", style("1;32", "Done."), s.files, shown.display());
-    } else {
-        let mut line = format!("{} files in {secs:.1} s", s.files);
-        if s.fetched > 0 {
-            line += &format!(", downloaded {} ({}/s)", size(s.fetched), size((s.fetched as f64 / secs.max(0.001)) as u64));
-        }
-        if s.reused > 0 {
-            line += &format!(", kept {}", size(s.reused));
-        }
-        if s.removed > 0 {
-            line += &format!(", removed {} old files", s.removed);
-        }
-        eprintln!("{} {line}\n{}", style("1;32", "Done."), shown.display());
+    if made < places.len() {
+        bail!("{} of the {} languages could not be downloaded", places.len() - made, places.len());
     }
     if missing > 0 {
         bail!("{missing} of the depots above could not be downloaded");
@@ -437,45 +538,130 @@ fn grab(what: &str, args: &Args, only_info: bool) -> Res {
     Ok(())
 }
 
-/// Gets whatever a depot still lacks (key, manifest) with the account.
-fn fetch_manifest(
+fn report(s: &Summary, dir: &Path) {
+    let dir = std::path::absolute(dir).unwrap_or(dir.into());
+    if s.written + s.reused + s.copied == 0 && s.removed == 0 {
+        return eprintln!("{} {} files are up to date in {}", style("1;32", "Done."), s.files, dir.display());
+    }
+    let secs = s.time.as_secs_f64();
+    let mut line = format!("{} files in {secs:.1} s", s.files);
+    if s.fetched > 0 {
+        line += &format!(", downloaded {} ({}/s)", size(s.fetched), size((s.fetched as f64 / secs.max(0.001)) as u64));
+    }
+    if s.copied > 0 {
+        line += &format!(", copied {} from the other folders", size(s.copied));
+    }
+    if s.reused > 0 {
+        line += &format!(", kept {}", size(s.reused));
+    }
+    if s.removed > 0 {
+        line += &format!(", removed {} old files", s.removed);
+    }
+    eprintln!("{} {line}\n{}", style("1;32", "Done."), dir.display());
+}
+
+/// Gets whatever the chosen depots still lack (key, manifest) with the account.
+fn complete(
     cm: &mut Option<Cm>,
     app: u32,
-    d: &DepotInfo,
-    key: Option<[u8; 32]>,
-    gid: u64,
-    args: &Args,
+    offers: Vec<Offer>,
+    skip: &[Option<String>],
+    branch: &str,
     servers: &[String],
-) -> Res<Depot> {
-    if cm.is_none() {
-        // A lua script without its manifest: only the account can help.
-        if Session::load().is_none() {
-            bail!("manifest {}_{gid}.manifest is missing, and fetching it needs a login (steamgrab login)", d.id);
-        }
-        *cm = Some(online()?.0);
-    }
-    let Some(cm) = cm else { bail!("not connected") };
-    let owner = if d.from != 0 { d.from } else { app };
-    let key = match key {
-        Some(k) => k,
-        None => cm.depot_key(d.id, owner)?.ok_or("your account does not own it")?,
-    };
-    let code = cm.manifest_code(owner, d.id, gid, &args.branch)?;
-    if code == 0 {
-        bail!("Steam does not hand out manifest {gid}");
-    }
-    let mut last = Error("there is no content server".into());
-    for host in servers.iter().take(4) {
-        match http::get(host, &format!("/depot/{}/manifest/{gid}/5/{code}", d.id)) {
-            Ok(raw) => {
-                let manifest = Manifest::parse(&raw, Some(&key))?;
-                if manifest.depot != d.id || manifest.gid != gid {
-                    bail!("the server sent a different manifest than requested");
-                }
-                return Ok(Depot { id: d.id, key, manifest });
+) -> Res<Vec<Option<Res<Depot>>>> {
+    let mut out = Vec::new();
+    let (mut lacking, mut asks) = (Vec::new(), Vec::new());
+    for (i, (o, skip)) in offers.into_iter().zip(skip).enumerate() {
+        let depot = o.info.id;
+        out.push(match (o.key, o.manifest) {
+            _ if skip.is_some() => None,
+            (Some(key), Some(manifest)) => Some(Ok(Depot { id: depot, key, manifest })),
+            (key, _) => {
+                lacking.push((i, key));
+                asks.push(Ask { app: if o.info.from != 0 { o.info.from } else { app }, depot, gid: o.gid });
+                None
             }
-            Err(e) => last = e,
+        });
+    }
+    if asks.is_empty() {
+        return Ok(out);
+    }
+    if cm.is_none() {
+        // A lua script without its manifests: only the account can help.
+        let e = if Session::load().is_none() {
+            "fetching it needs a login (steamgrab login)".to_string()
+        } else {
+            match online() {
+                Ok((c, _)) => {
+                    *cm = Some(c);
+                    String::new()
+                }
+                Err(e) => e.0,
+            }
+        };
+        if !e.is_empty() {
+            for ((i, _), a) in lacking.iter().zip(&asks) {
+                out[*i] = Some(Err(Error(format!("manifest {}_{}.manifest is missing, and {e}", a.depot, a.gid))));
+            }
         }
     }
-    Err(last)
+    let Some(cm) = cm else { return Ok(out) };
+    let permits = cm.permits(&asks, branch)?;
+    let fetch = |n: usize| {
+        let (a, p) = (&asks[n], &permits[n]);
+        let key = lacking[n].1.or(p.key).ok_or("your account does not own it")?;
+        if p.code == 0 {
+            bail!("Steam does not hand out manifest {}", a.gid);
+        }
+        let raw = first_answer(servers, &format!("/depot/{}/manifest/{}/5/{}", a.depot, a.gid, p.code))?;
+        let manifest = Manifest::parse(&raw, Some(&key))?;
+        if manifest.depot != a.depot || manifest.gid != a.gid {
+            bail!("the server sent a different manifest than requested");
+        }
+        Ok(Depot { id: a.depot, key, manifest })
+    };
+    let next = AtomicUsize::new(0);
+    let out = Mutex::new(out);
+    std::thread::scope(|s| {
+        for _ in 0..asks.len().min(8) {
+            s.spawn(|| {
+                while let n = next.fetch_add(1, Relaxed)
+                    && n < asks.len()
+                {
+                    let got = fetch(n);
+                    out.lock().unwrap()[lacking[n].0] = Some(got);
+                }
+            });
+        }
+    });
+    Ok(out.into_inner().unwrap())
+}
+
+/// Requests a file from one server after the other. Some need many seconds to get at a file
+/// that nobody asked for recently, so the next one is asked after a second, too.
+fn first_answer(servers: &[String], path: &str) -> Res<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    let mut last = Error("there is no content server".into());
+    let mut servers = servers.iter().take(4);
+    let mut open = 0;
+    loop {
+        let mut patience = Duration::from_secs(60);
+        if let Some(host) = servers.next() {
+            let (tx, host, path) = (tx.clone(), host.clone(), path.to_string());
+            std::thread::spawn(move || tx.send(http::get(&host, &path)));
+            open += 1;
+            patience = Duration::from_secs(1);
+        }
+        if open == 0 {
+            return Err(last);
+        }
+        match rx.recv_timeout(patience) {
+            Ok(Ok(file)) => return Ok(file),
+            Ok(Err(e)) => {
+                last = e;
+                open -= 1;
+            }
+            Err(_) => {}
+        }
+    }
 }

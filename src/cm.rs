@@ -8,7 +8,7 @@ use crate::http;
 use crate::kv::Kv;
 use crate::pb::{self, Fields, Pb};
 use crate::sys::random_array;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 
 const PROTO: u32 = 0x8000_0000;
@@ -57,6 +57,21 @@ pub fn result_text(code: u64) -> String {
         _ => return format!("Steam error {code}"),
     };
     s.to_string()
+}
+
+/// A manifest the account should fetch.
+pub struct Ask {
+    pub app: u32,
+    pub depot: u32,
+    pub gid: u64,
+}
+
+#[derive(Default)]
+pub struct Permit {
+    /// `None` when the account may not have this depot.
+    pub key: Option<[u8; 32]>,
+    /// Good for a few minutes; 0 when it is denied.
+    pub code: u64,
 }
 
 impl Cm {
@@ -300,17 +315,33 @@ impl Cm {
         }
     }
 
-    /// `None` when the account may not have this depot.
-    pub fn depot_key(&mut self, depot: u32, app: u32) -> Res<Option<[u8; 32]>> {
-        let r = self.request(DEPOT_KEY, Pb::default().num(1, depot as u64).num(2, app as u64))?;
-        Ok(if pb::num(&r, 1) == OK { pb::bytes(&r, 3).try_into().ok() } else { None })
-    }
-
-    /// Short-lived permission to fetch a manifest, 0 when it is denied.
-    pub fn manifest_code(&mut self, app: u32, depot: u32, gid: u64, branch: &str) -> Res<u64> {
-        let ask = Pb::default().num(1, app as u64).num(2, depot as u64).num(3, gid).bytes(4, branch);
-        let (code, r) = self.call("ContentServerDirectory.GetManifestRequestCode#1", ask)?;
-        Ok(if code == OK { pb::num(&r, 1) } else { 0 })
+    /// Asks for the keys of depots and for permission to fetch their manifests. Every answer
+    /// takes a while, so all questions go out together.
+    pub fn permits(&mut self, asks: &[Ask], branch: &str) -> Res<Vec<Permit>> {
+        let mut out: Vec<Permit> = asks.iter().map(|_| Permit::default()).collect();
+        let mut open = HashMap::new();
+        for (i, a) in asks.iter().enumerate() {
+            let (app, depot) = (a.app as u64, a.depot as u64);
+            self.job += 1;
+            open.insert(self.job, i);
+            self.send(DEPOT_KEY, Pb::default().fixed64(10, self.job), Pb::default().num(1, depot).num(2, app))?;
+            self.job += 1;
+            open.insert(self.job, i);
+            let header = Pb::default().fixed64(10, self.job).bytes(12, "ContentServerDirectory.GetManifestRequestCode#1");
+            self.send(SERVICE_CALL, header, Pb::default().num(1, app).num(2, depot).num(3, a.gid).bytes(4, branch))?;
+        }
+        while !open.is_empty() {
+            let m = self.wait(|m| open.contains_key(&pb::num(&m.header, 11)))?;
+            let Some(i) = open.remove(&pb::num(&m.header, 11)) else { continue };
+            if m.kind == DEPOT_KEY + 1 {
+                if pb::num(&m.body, 1) == OK {
+                    out[i].key = pb::bytes(&m.body, 3).try_into().ok();
+                }
+            } else if pb::num(&m.header, 13) == OK {
+                out[i].code = pb::num(&m.body, 1);
+            }
+        }
+        Ok(out)
     }
 
     /// Names of the games the account owns.

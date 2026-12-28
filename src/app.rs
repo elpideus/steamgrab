@@ -31,6 +31,7 @@ pub struct DepotInfo {
     pub manifests: Vec<(String, u64, u64)>,
 }
 
+#[derive(Clone)]
 pub struct Choice {
     pub os: Option<String>,
     pub arch: Option<String>,
@@ -110,6 +111,10 @@ impl DepotInfo {
         self.low_violence
     }
 
+    pub fn is_for(&self, lang: &str) -> bool {
+        self.lang == lang
+    }
+
     fn runs_on(&self, os: &str) -> bool {
         self.os.is_empty() || self.os.split(',').any(|o| o.trim() == os)
     }
@@ -187,6 +192,27 @@ pub fn choose(depots: &[DepotInfo], c: &Choice) -> Chosen {
     Chosen { skip, fold_case: os != "linux" || c.os.is_none() && !native }
 }
 
+/// The languages there is a separate version for, on the chosen system.
+pub fn languages(depots: &[DepotInfo], c: &Choice) -> Vec<String> {
+    let has = |lang: &str, part: fn(&DepotInfo, &str) -> bool| {
+        let r = choose(depots, &Choice { lang: lang.into(), ..c.clone() });
+        depots.iter().zip(r.skip).any(|(d, skip)| skip.is_none() && part(d, lang))
+    };
+    let mut all: Vec<String> = Vec::new();
+    for d in depots {
+        // They become folder names.
+        let plain = !d.lang.is_empty() && d.lang.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if plain && !all.contains(&d.lang) && has(&d.lang, |d, lang| d.lang == lang) {
+            all.push(d.lang.clone());
+        }
+    }
+    // Some games only keep their translations apart. What is left is what a normal download gives.
+    if !all.is_empty() && !all.iter().any(|l| l == "english") && has("english", |d, _| d.lang.is_empty() && d.from == 0) {
+        all.insert(0, "english".into());
+    }
+    all
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,9 +227,31 @@ mod tests {
         "17" { }
         "18" { "optional" "1" } "branches" { "public" { } "beta" { } } } }"#;
 
+    fn depots(doc: &str) -> Vec<DepotInfo> {
+        Kv::parse(doc).kids.remove(0).at(&["depots"]).kids.iter().filter_map(DepotInfo::parse).collect()
+    }
+
+    #[test]
+    fn languages_on_offer() {
+        let on = |doc: &str, os: &str, low: bool| {
+            let os = Some(os.to_string());
+            languages(&depots(doc), &Choice { os, arch: None, lang: "x".into(), low_violence: low, all: false, depots: vec![] })
+        };
+        assert_eq!(on(DOC, "windows", false), ["italian", "english"]);
+        // A plain version without a language of its own, translations for one system only,
+        // one that is low violence, and a name that is no folder.
+        let doc = r#""1" { "depots" { "2" { } "3" { "config" { "language" "french" "oslist" "windows" } }
+            "4" { "config" { "language" "german" "lowviolence" "1" } } "5" { "config" { "language" "../x" } } } }"#;
+        assert_eq!(on(doc, "windows", false), ["english", "french"]);
+        assert_eq!(on(doc, "windows", true), ["english", "french", "german"]);
+        assert!(on(doc, "linux", false).is_empty());
+        // Redistributables are not a version of the game.
+        let doc = r#""1" { "depots" { "2" { "depotfromapp" "7" } "3" { "config" { "language" "french" } } } }"#;
+        assert_eq!(on(doc, "windows", false), ["french"]);
+    }
+
     fn picked(f: impl Fn(&mut Choice)) -> Vec<u32> {
-        let kv = Kv::parse(DOC).kids.remove(0);
-        let d: Vec<_> = kv.at(&["depots"]).kids.iter().filter_map(DepotInfo::parse).collect();
+        let d = depots(DOC);
         assert_eq!((d.len(), d[0].manifests[0].1, d[1].manifests[0].1), (8, 5, 6));
         let mut c = Choice {
             os: Some("windows".into()),

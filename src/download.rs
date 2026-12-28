@@ -11,7 +11,7 @@
 use crate::bail;
 use crate::err::{Context, Error, Res};
 use crate::http::Conn;
-use crate::manifest::{DIRECTORY, File, Manifest, SYMLINK, Sha};
+use crate::manifest::{Chunk, DIRECTORY, File, Manifest, SYMLINK, Sha};
 use crate::ui::Bar;
 use codec::Aes;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -40,6 +40,7 @@ const STALL: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 1000 
 /// Wait after repeated trouble with a connection; doubles up to 64 times.
 const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 50 });
 
+#[derive(Clone)]
 pub struct Depot {
     pub id: u32,
     pub key: [u8; 32],
@@ -58,6 +59,8 @@ pub struct Config {
     pub fold_case: bool,
     /// Glob patterns; empty means everything.
     pub only: Vec<String>,
+    /// Folders with other versions of the game, to copy from instead of downloading.
+    pub others: Vec<PathBuf>,
 }
 
 #[derive(Default)]
@@ -66,6 +69,8 @@ pub struct Summary {
     pub fetched: u64,
     pub written: u64,
     pub reused: u64,
+    /// Bytes taken from other folders.
+    pub copied: u64,
     pub removed: usize,
     pub time: Duration,
 }
@@ -160,7 +165,7 @@ pub fn run(depots: &mut [Depot], cfg: &Config) -> Res<Summary> {
         places.push(Some(f.chunks.iter().map(|_| AtomicU64::new(MISSING)).collect()));
     }
     let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
-    check(&entries, &places, &checks, check_bytes, cpus)?;
+    check(&entries, &places, &checks, check_bytes, cpus);
 
     // From here on files change, so the old lists become mere hints.
     let changed = places.iter().any(|p| p.is_some());
@@ -173,11 +178,16 @@ pub fn run(depots: &mut [Depot], cfg: &Config) -> Res<Summary> {
         fs::create_dir_all(d).context(d.display())?;
     }
     let mut sum = Summary { files: entries.len(), ..Summary::default() };
+    for (e, place) in entries.iter().zip(&places) {
+        if let Some(place) = place {
+            sum.reused += prepare(e, place, &state.join("moving")).context(e.path.display())?;
+        }
+    }
+    sum.copied = cfg.others.iter().map(|dir| borrow(&entries, &places, dir, cpus)).sum();
     let mut jobs: Vec<Job> = Vec::new();
     let mut by_sha: HashMap<Sha, usize> = HashMap::new();
     for (i, e) in entries.iter().enumerate() {
         let Some(place) = &places[i] else { continue };
-        sum.reused += prepare(e, place, &state.join("moving")).context(e.path.display())?;
         for (c, at) in e.file.chunks.iter().zip(place) {
             if at.load(Relaxed) != MISSING {
                 continue;
@@ -284,48 +294,146 @@ fn load_installed(state: &Path) -> Vec<Installed> {
 
 /// Looks for the data of every chunk in `checks`, first where it belongs, then where the
 /// previous version had it.
-fn check(entries: &[Entry], places: &[Option<Vec<AtomicU64>>], checks: &[(usize, usize)], total: u64, cpus: usize) -> Res {
-    if checks.is_empty() {
-        return Ok(());
+fn check(entries: &[Entry], places: &[Option<Vec<AtomicU64>>], checks: &[(usize, usize)], total: u64, cpus: usize) {
+    on_all_cpus("Checking   ", checks.len(), total, cpus, |next, done| {
+        let mut open: Option<(usize, fs::File, HashMap<Sha, u64>)> = None;
+        let mut buf = Vec::new();
+        while let Some(&(i, c)) = checks.get(next.fetch_add(1, Relaxed)) {
+            let e = &entries[i];
+            if open.as_ref().is_none_or(|o| o.0 != i) {
+                let Ok(f) = fs::File::open(&e.path) else { continue };
+                let moved = e.old.filter(|o| o.sha != e.file.sha);
+                let moved = moved.map(|o| o.chunks.iter().map(|c| (c.sha, c.off)).collect());
+                open = Some((i, f, moved.unwrap_or_default()));
+            }
+            let Some((_, f, moved)) = &open else { continue };
+            let chunk = &e.file.chunks[c];
+            let mut holds = |off| holds(f, off, chunk, &mut buf);
+            let place = if holds(chunk.off) {
+                IN_PLACE
+            } else {
+                moved.get(&chunk.sha).copied().filter(|&o| o != chunk.off && holds(o)).unwrap_or(MISSING)
+            };
+            if let Some(p) = &places[i] {
+                p[c].store(place, Relaxed);
+            }
+            done.fetch_add(chunk.len as u64, Relaxed);
+        }
+    });
+}
+
+/// Reads a chunk into `buf` and tells whether it is the right one.
+fn holds(f: &fs::File, off: u64, chunk: &Chunk, buf: &mut Vec<u8>) -> bool {
+    buf.resize(chunk.len as usize, 0);
+    read_at(f, buf, off).is_ok() && codec::sha1(buf) == chunk.sha
+}
+
+/// Runs `work` on every CPU until the first counter, from which it draws its tasks, has
+/// passed `tasks`. The second one is for the bytes that are done.
+fn on_all_cpus(label: &'static str, tasks: usize, total: u64, cpus: usize, work: impl Fn(&AtomicUsize, &AtomicU64) + Sync) {
+    if tasks == 0 {
+        return;
     }
     let (next, done) = (AtomicUsize::new(0), AtomicU64::new(0));
     std::thread::scope(|s| {
-        for _ in 0..cpus.min(checks.len()) {
-            s.spawn(|| {
-                let mut open: Option<(usize, fs::File, HashMap<Sha, u64>)> = None;
-                let mut buf = Vec::new();
-                while let Some(&(i, c)) = checks.get(next.fetch_add(1, Relaxed)) {
-                    let e = &entries[i];
-                    if open.as_ref().is_none_or(|o| o.0 != i) {
-                        let Ok(f) = fs::File::open(&e.path) else { continue };
-                        let moved = e.old.filter(|o| o.sha != e.file.sha);
-                        let moved = moved.map(|o| o.chunks.iter().map(|c| (c.sha, c.off)).collect());
-                        open = Some((i, f, moved.unwrap_or_default()));
-                    }
-                    let Some((_, f, moved)) = &open else { continue };
-                    let chunk = &e.file.chunks[c];
-                    buf.resize(chunk.len as usize, 0);
-                    let mut holds = |off| read_at(f, &mut buf, off).is_ok() && codec::sha1(&buf) == chunk.sha;
-                    let place = if holds(chunk.off) {
-                        IN_PLACE
-                    } else {
-                        moved.get(&chunk.sha).copied().filter(|&o| o != chunk.off && holds(o)).unwrap_or(MISSING)
-                    };
-                    if let Some(p) = &places[i] {
-                        p[c].store(place, Relaxed);
-                    }
-                    done.fetch_add(chunk.len as u64, Relaxed);
-                }
-            });
+        for _ in 0..cpus.min(tasks) {
+            s.spawn(|| work(&next, &done));
         }
-        let mut bar = Bar::new("Checking   ");
-        while next.load(Relaxed) < checks.len() {
+        let mut bar = Bar::new(label);
+        while next.load(Relaxed) < tasks {
             bar.draw(done.load(Relaxed), total);
             std::thread::sleep(Duration::from_millis(20));
         }
         bar.clear();
     });
-    Ok(())
+}
+
+/// Takes missing chunks from another folder with the game, for example in another language,
+/// and returns their size. Whatever is not intact there stays missing.
+fn borrow(entries: &[Entry], places: &[Option<Vec<AtomicU64>>], dir: &Path, cpus: usize) -> u64 {
+    // Where to find each missing chunk, and each file that is missing altogether.
+    let mut chunks: HashMap<Sha, Option<(usize, u64)>> = HashMap::new();
+    let mut files: HashMap<Sha, Option<usize>> = HashMap::new();
+    let mut gaps = Vec::new();
+    for (i, e) in entries.iter().enumerate() {
+        let Some(place) = &places[i] else { continue };
+        let before = gaps.len();
+        gaps.extend((0..place.len()).filter(|&c| place[c].load(Relaxed) == MISSING).map(|c| (i, c)));
+        chunks.extend(gaps[before..].iter().map(|g| (e.file.chunks[g.1].sha, None)));
+        if !place.is_empty() && gaps.len() - before == place.len() {
+            files.insert(e.file.sha, None);
+        }
+    }
+    if gaps.is_empty() {
+        return 0;
+    }
+    let mut paths = Vec::new();
+    let lists = load_installed(&dir.join(STATE_DIR)).into_iter().filter(|i| i.trusted);
+    for f in lists.flat_map(|i| i.list.files) {
+        let path = dir.join(&f.path);
+        let useful = f.chunks.iter().any(|c| chunks.get(&c.sha) == Some(&None));
+        if !useful || fs::metadata(&path).map_or(0, |m| m.len()) != f.size {
+            continue;
+        }
+        for c in &f.chunks {
+            if let Some(at @ None) = chunks.get_mut(&c.sha) {
+                *at = Some((paths.len(), c.off));
+            }
+        }
+        if let Some(from @ None) = files.get_mut(&f.sha) {
+            *from = Some(paths.len());
+        }
+        paths.push(path);
+    }
+    gaps.retain(|&(i, c)| chunks[&entries[i].file.chunks[c].sha].is_some());
+
+    // Some file systems let files share their data, which takes neither time nor space.
+    let mut shared = vec![false; entries.len()];
+    for w in gaps.chunk_by(|a, b| a.0 == b.0) {
+        let e = &entries[w[0].0];
+        let Some(&Some(from)) = files.get(&e.file.sha).filter(|_| w.len() == e.file.chunks.len()) else { continue };
+        let (Ok(from), Ok(to)) = (fs::File::open(&paths[from]), fs::OpenOptions::new().write(true).open(&e.path)) else {
+            continue;
+        };
+        if !crate::sys::share_data(&from, &to) {
+            break;
+        }
+        shared[w[0].0] = to.set_len(e.file.size).is_ok();
+    }
+
+    let copied = AtomicU64::new(0);
+    let total = gaps.iter().map(|&(i, c)| entries[i].file.chunks[c].len as u64).sum();
+    on_all_cpus("Copying    ", gaps.len(), total, cpus, |next, done| {
+        type Open = Option<(usize, fs::File)>;
+        let (mut from, mut to): (Open, Open) = (None, None);
+        let mut buf = Vec::new();
+        while let Some(&(i, c)) = gaps.get(next.fetch_add(1, Relaxed)) {
+            let chunk = &entries[i].file.chunks[c];
+            let mut copy = || {
+                if to.as_ref().is_none_or(|t| t.0 != i) {
+                    to = Some((i, fs::OpenOptions::new().read(true).write(true).open(&entries[i].path).ok()?));
+                }
+                let to = &to.as_ref()?.1;
+                if shared[i] {
+                    return holds(to, chunk.off, chunk, &mut buf).then_some(());
+                }
+                let (path, off) = chunks[&chunk.sha]?;
+                if from.as_ref().is_none_or(|f| f.0 != path) {
+                    from = Some((path, fs::File::open(&paths[path]).ok()?));
+                }
+                if !holds(&from.as_ref()?.1, off, chunk, &mut buf) {
+                    return None;
+                }
+                write_at(to, &buf, chunk.off).ok()
+            };
+            if let (Some(()), Some(place)) = (copy(), &places[i]) {
+                place[c].store(IN_PLACE, Relaxed);
+                copied.fetch_add(chunk.len as u64, Relaxed);
+            }
+            done.fetch_add(chunk.len as u64, Relaxed);
+        }
+    });
+    copied.into_inner()
 }
 
 /// Gives a file its final size and moves reusable chunks to their new offsets. Returns the

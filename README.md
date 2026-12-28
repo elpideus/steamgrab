@@ -94,6 +94,8 @@ command again.
 | `steamgrab logout` | Forgets the login, and tells Steam to end it |
 | `steamgrab update` | Gets the newest SteamGrab. `upgrade` does the same |
 | `steamgrab update --check` | Only says whether there is a newer one |
+| `steamgrab config` | Shows the folder where SteamGrab keeps your login |
+| `steamgrab config <folder>` | Moves it to another folder, for good |
 
 <details>
 <summary><b>All options</b></summary>
@@ -103,7 +105,7 @@ command again.
 | `-o`, `--out <folder>` | Where to put the game |
 | `--os <name>` | `windows`, `linux` or `macos`. Default: this system, or Windows if the game has no version for it |
 | `--arch <32\|64>` | Default: 64 if the game has it |
-| `--lang <name>` | Default: `english` |
+| `--lang <name,...>` | Default: `english`. Several, or `all`, get [a folder each](#every-language-at-once) |
 | `--branch <name>` | A beta branch, as listed by `steamgrab info`. Branches with a password are not supported |
 | `--depot <id,...>` | Exactly these depots |
 | `--manifest <id>` | An older version. Needs a single `--depot` |
@@ -113,9 +115,24 @@ command again.
 | `--verify` | Check every file, even if the last run finished |
 | `-j`, `--jobs <n>` | Connections. Default: 24 |
 | `--cdn <host>` | Use this content server, for example a LAN cache |
+| `--config <folder>` | Keep the login in this folder, for this run only. It is created if it does not exist |
 | `--https` | Fetch the pieces of a game over HTTPS as well. They are checked either way |
 
 </details>
+
+## Every language at once
+
+```
+steamgrab syberia --lang all
+steamgrab syberia --lang english,french
+```
+
+Each language becomes a complete game in a folder of its own, such as `Syberia/english` and `Syberia/french`.
+They cannot share one folder, because their files often have the same names.
+
+What the languages have in common is downloaded once and then copied. On Btrfs and XFS the copies even share
+their space on the disk. Continuing, repairing and updating work as always, with the same command.
+`steamgrab info <game>` shows which languages there are.
 
 ## Good to know
 
@@ -126,6 +143,10 @@ everything it skips and why, and the options above override each choice.
 **Where is my login kept?** In `~/.config/steamgrab` on Linux and `%APPDATA%\steamgrab` on Windows, as a token
 like the one Steam's own client keeps. Your password is never stored. Treat the file like a password, and don't
 share it.
+
+**Can I keep it somewhere else?** `steamgrab config <folder>` moves it there and remembers the place in a small
+note in the usual folder. `--config <folder>` uses another folder for a single run, which also helps with a
+second account. If you choose a USB stick, whoever has the stick can use your login.
 
 **Is the connection secure?** Logins, manifests and SteamGrab's own updates only travel encrypted. The pieces of
 a game come over plain HTTP, as in Steam's own client, and are checked before they are written. `--https`

@@ -1,7 +1,10 @@
 //! The few things the standard library leaves to the operating system.
 
+use crate::bail;
+use crate::err::{Context, Res};
 use std::io::{BufRead, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 #[cfg(unix)]
 pub fn random(buf: &mut [u8]) {
@@ -108,12 +111,100 @@ pub fn ask(prompt: &str, secret: bool) -> Option<String> {
     Some(s)
 }
 
+/// Lets a file share the data of another one, without copying it. Only some file systems
+/// can do that, such as Btrfs and XFS.
+#[cfg(target_os = "linux")]
+pub fn share_data(from: &std::fs::File, to: &std::fs::File) -> bool {
+    use std::ffi::c_ulong;
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn ioctl(fd: i32, request: c_ulong, ...) -> i32;
+    }
+    const FICLONE: c_ulong = 0x4004_9409;
+    // SAFETY: this request takes another open file as its argument, and no memory.
+    unsafe { ioctl(to.as_raw_fd(), FICLONE, from.as_raw_fd()) == 0 }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn share_data(_: &std::fs::File, _: &std::fs::File) -> bool {
+    false
+}
+
+fn var(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// The folder for this run only, if there is one (`--config`).
+static CONFIG: OnceLock<PathBuf> = OnceLock::new();
+
+/// In the usual settings folder: the path of the one that is used instead.
+const ELSEWHERE: &str = "location";
+
 /// Folder for the saved login.
 pub fn config_dir() -> Option<PathBuf> {
-    let var = |v: &str| std::env::var_os(v).filter(|v| !v.is_empty()).map(PathBuf::from);
-    if let Some(d) = var("STEAMGRAB_HOME") {
-        return Some(d);
+    CONFIG.get().cloned().or_else(|| var("STEAMGRAB_HOME")).or_else(moved_config).or_else(usual_config)
+}
+
+/// The folder the user chose with `steamgrab config`.
+fn moved_config() -> Option<PathBuf> {
+    let to = std::fs::read_to_string(usual_config()?.join(ELSEWHERE)).ok()?;
+    Some(to.trim_end_matches(['\r', '\n']).into()).filter(|p: &PathBuf| p.is_absolute())
+}
+
+/// The chosen folder, if it is not there, for example because its drive is not plugged in.
+pub fn lost_config() -> Option<PathBuf> {
+    config_dir().filter(|d| moved_config().as_ref() == Some(d) && !d.is_dir())
+}
+
+/// Uses another folder for this run, and creates it.
+pub fn use_config(dir: &str) -> Res {
+    let dir = std::path::absolute(dir).context(dir)?;
+    std::fs::create_dir_all(&dir).context(dir.display())?;
+    let _ = CONFIG.set(dir);
+    Ok(())
+}
+
+/// Moves the settings to another folder for good, and creates it. The usual folder keeps a
+/// note that says where they are.
+pub fn move_config(dir: &str) -> Res<PathBuf> {
+    if CONFIG.get().is_some() {
+        bail!("--config is for a single run, so it does not go with steamgrab config");
     }
+    if let Some(d) = var("STEAMGRAB_HOME") {
+        bail!("STEAMGRAB_HOME is set to {}, which takes precedence", d.display());
+    }
+    let (Some(usual), Some(old)) = (usual_config(), config_dir()) else { bail!("there is no home folder to keep a note in") };
+    let new = std::path::absolute(dir).context(dir)?;
+    std::fs::create_dir_all(&new).context(new.display())?;
+    std::fs::create_dir_all(&usual).context(usual.display())?;
+    let same = |a: &Path, b: &Path| a == b || a.canonicalize().is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b));
+    if same(&new, &old) {
+        return Ok(old);
+    }
+    let (from, to) = (old.join("session"), new.join("session"));
+    let login = std::fs::read(&from).ok();
+    if let Some(login) = &login {
+        if to.exists() {
+            bail!("{} already has a login. To use that one, run steamgrab logout first", new.display());
+        }
+        write_private(&to, login).context(to.display())?;
+    }
+    let note = usual.join(ELSEWHERE);
+    if same(&new, &usual) {
+        std::fs::remove_file(&note).context(note.display())?;
+    } else {
+        std::fs::write(&note, format!("{}\n", new.display())).context(note.display())?;
+    }
+    if login.is_some() {
+        std::fs::remove_file(&from).context(from.display())?;
+    }
+    // Only goes away when nothing else is in it.
+    let _ = std::fs::remove_dir(&old);
+    Ok(new)
+}
+
+/// Where the settings are unless the user wants them elsewhere.
+pub fn usual_config() -> Option<PathBuf> {
     let base = if cfg!(windows) {
         var("APPDATA")?
     } else if cfg!(target_vendor = "apple") {
