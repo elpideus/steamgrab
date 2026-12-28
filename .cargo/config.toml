@@ -1,0 +1,10 @@
+# One .exe that runs on any Windows 10 or 11 without the Visual C++ redistributable: the
+# compiler's runtime is built in, and the C library that is part of Windows is used as it is.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = [
+    "-Ctarget-feature=+crt-static",
+    "-Clink-arg=/NODEFAULTLIB:libucrt.lib",
+    "-Clink-arg=/DEFAULTLIB:ucrt.lib",
+    # Microsoft does not ship the debug files its runtime refers to.
+    "-Clink-arg=/IGNORE:4099",
+]

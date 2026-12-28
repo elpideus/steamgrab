@@ -1,0 +1,112 @@
+# Builds SteamGrab for Linux and Windows whenever there is a new release, and adds the programs to it.
+#
+# It starts with a v* tag, however the tag comes about:
+#   - scripts/release.sh 0.2.0 sets the version, tags it and pushes. The release is created here,
+#     with that version's section of CHANGELOG.md as its notes.
+#   - "Draft a new release" on GitHub, with a new tag. Its title and notes stay as they were written,
+#     and the programs are added a few minutes later.
+# The programs get their version from the tag. One with a "-" (v0.3.0-beta.1) is a pre-release, which
+# neither the README's links nor `steamgrab update` lead to.
+#
+# The names of the files are the same in every release. The README's links and `steamgrab update`
+# (src/update.rs) count on them, and on SHA256SUMS.
+#
+# Run by hand (Actions, Release, Run workflow), it only builds, and keeps the programs as artifacts.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One run per ref at a time, and never cancelled halfway through publishing.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    name: Checks
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: Build for ${{ matrix.name }}
+    strategy:
+      matrix:
+        include:
+          # The oldest Ubuntu there is, so that the program runs wherever glibc is 2.35 or newer.
+          - { name: Linux, os: ubuntu-22.04, program: steamgrab, file: steamgrab-linux-x86_64 }
+          - { name: Windows, os: windows-latest, program: steamgrab.exe, file: steamgrab.exe }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+      - name: Version
+        if: github.ref_type == 'tag'
+        run: scripts/version.sh "${GITHUB_REF_NAME#v}"
+      - name: Build
+        run: cargo build --release --locked
+      - name: The program starts, and is the version of the tag
+        run: |
+          said=$("target/release/${{ matrix.program }}" --version)
+          echo "$said"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$said" != "steamgrab ${GITHUB_REF_NAME#v}" ]]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but this is $said."
+            exit 1
+          fi
+          mkdir dist
+          cp "target/release/${{ matrix.program }}" "dist/${{ matrix.file }}"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ matrix.file }}
+          path: dist/${{ matrix.file }}
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    name: Publish
+    if: github.event_name == 'push'
+    needs: [checks, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          merge-multiple: true
+          path: dist
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum steamgrab* > SHA256SUMS
+          tee -a "$GITHUB_STEP_SUMMARY" < SHA256SUMS
+      - name: Publish
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            # Written on GitHub, or this is a second run: only the files are missing.
+            gh release upload "$TAG" dist/* --clobber
+          else
+            scripts/notes.sh "${TAG#v}" > notes.md
+            flags=()
+            [[ "$TAG" == *-* ]] && flags=(--prerelease --latest=false)
+            gh release create "$TAG" dist/* --verify-tag --title "SteamGrab ${TAG#v}" --notes-file notes.md "${flags[@]}"
+          fi

@@ -1,0 +1,5 @@
+[package]
+name = "codec"
+version = "0.1.0"
+edition = "2024"
+description = "Crypto and decompression used by Steam depots, without dependencies"

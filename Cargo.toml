@@ -1,0 +1,31 @@
+[package]
+name = "steamgrab"
+version = "0.1.0"
+edition = "2024"
+description = "A small, fast downloader for your Steam games"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/elpideus/steamgrab"
+
+[workspace]
+members = ["codec"]
+
+[dependencies]
+codec = { path = "codec" }
+ring = { version = "0.17", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+webpki = { version = "0.103", package = "rustls-webpki", default-features = false, features = ["ring", "std"] }
+webpki-roots = "1.0.12"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Hashing, decryption and decompression decide the download speed on fast links.
+[profile.release.package.codec]
+opt-level = 3
+
+[profile.dev.package.codec]
+opt-level = 3
