@@ -89,7 +89,7 @@ command again.
 | --- | --- |
 | `steamgrab <game>` | Downloads a game: part of its name, its app id, or its link in the Steam store |
 | `steamgrab info <game>` | Shows what a game consists of, without downloading it |
-| `steamgrab list [text]` | Lists your games, or those whose name contains the text |
+| `steamgrab list [text]` | Lists your games and those of your Steam Family, or only those whose name contains the text |
 | `steamgrab login [user]` | Logs in with a QR code, or with a password and Steam Guard |
 | `steamgrab logout` | Forgets the login, and tells Steam to end it |
 | `steamgrab update` | Gets the newest SteamGrab. `upgrade` does the same |
@@ -135,6 +135,9 @@ their space on the disk. Continuing, repairing and updating work as always, with
 `steamgrab info <game>` shows which languages there are.
 
 ## Good to know
+
+**Does it know my Steam Family?** Yes. `steamgrab list` marks the games that someone else in your family
+owns, and they download like your own. Steam decides who may play them, just as in its client.
 
 **Which parts of a game does it download?** Those that make up one working installation: one system, one
 architecture, one language, without the low violence version and whatever Steam marks as optional. It lists

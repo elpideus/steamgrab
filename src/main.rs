@@ -17,7 +17,7 @@ mod zip;
 
 use app::{AppInfo, Choice, Chosen, DepotInfo, choose, languages};
 use auth::Session;
-use cm::{Ask, Cm};
+use cm::{Ask, Cm, Game};
 use download::{Config, Depot, Summary};
 use err::{Context, Error, Res};
 use manifest::Manifest;
@@ -37,7 +37,7 @@ SteamGrab downloads your Steam games.
   steamgrab login          log in with a QR code
   steamgrab login <user>   log in with a password
   steamgrab logout         forget the login
-  steamgrab list [text]    show the games you own
+  steamgrab list [text]    show your games and those of your Steam Family
   steamgrab info <game>    show the depots of a game without downloading
   steamgrab update         get the newest SteamGrab (with --check: only look for it)
   steamgrab config [dir]   show the folder with your login, or move it
@@ -247,7 +247,7 @@ fn online() -> Res<(Cm, bool)> {
     Ok((cm, account.is_some()))
 }
 
-fn library() -> Res<Vec<(u32, String)>> {
+fn library() -> Res<Vec<Game>> {
     match online()? {
         (mut cm, true) => cm.library(),
         _ => bail!("you are not logged in, run: steamgrab login"),
@@ -257,12 +257,13 @@ fn library() -> Res<Vec<(u32, String)>> {
 fn list(filter: &str) -> Res {
     let low = filter.to_lowercase();
     let mut games = library()?;
-    games.retain(|g| g.1.to_lowercase().contains(&low));
+    games.retain(|g| g.name.to_lowercase().contains(&low));
     if games.is_empty() {
         bail!("no game in your library matches {filter:?}");
     }
-    for (id, name) in games {
-        ui::out(&format!("{id:>8}  {name}"));
+    for g in games {
+        let from = if g.family { style("90", "  (family)") } else { String::new() };
+        ui::out(&format!("{:>8}  {}{from}", g.id, g.name));
     }
     Ok(())
 }
@@ -274,16 +275,16 @@ fn find_app(what: &str) -> Res<u32> {
         return Ok(id);
     }
     let low = what.to_lowercase();
-    let mut hits: Vec<_> = library()?.into_iter().filter(|g| g.1.to_lowercase().contains(&low)).collect();
-    if let Some(i) = hits.iter().position(|g| g.1.to_lowercase() == low) {
+    let mut hits: Vec<_> = library()?.into_iter().filter(|g| g.name.to_lowercase().contains(&low)).collect();
+    if let Some(i) = hits.iter().position(|g| g.name.to_lowercase() == low) {
         hits.swap(0, i);
         hits.truncate(1);
     }
     match &hits[..] {
         [] => bail!("{what:?} is neither a file nor a game in your library"),
-        [one] => Ok(one.0),
+        [one] => Ok(one.id),
         _ => {
-            let names: Vec<_> = hits.iter().take(20).map(|g| format!("\n{:>8}  {}", g.0, g.1)).collect();
+            let names: Vec<_> = hits.iter().take(20).map(|g| format!("\n{:>8}  {}", g.id, g.name)).collect();
             bail!("several games match {what:?}, pass the id of the one you want:{}", names.concat())
         }
     }
@@ -476,9 +477,16 @@ fn grab(what: &str, args: &Args, only_info: bool) -> Res {
     let steam = if local_cdn { Vec::new() } else { servers(app)? };
     let mut missing = 0;
     let mut depots: Vec<Option<Depot>> = Vec::new();
+    // Steam offers every DLC of a game. Without those the account lacks, it is still complete.
+    let mut extras = vec![false; infos.len()];
     for (got, i) in complete(&mut cm, app, offers, &skip, &args.branch, &steam)?.into_iter().zip(&infos) {
         depots.push(match got {
             Some(Ok(d)) => Some(d),
+            Some(Err(e)) if e.0 == NOT_OWNED && i.dlc != 0 && args.choice.depots.is_empty() => {
+                eprintln!("{} DLC {}: it is not in your library", style("33", "Skipped"), i.dlc);
+                extras[depots.len()] = true;
+                None
+            }
             Some(Err(e)) => {
                 eprintln!("{} depot {}: {}", style("33", "Skipped"), i.id, e.0);
                 missing += 1;
@@ -502,7 +510,7 @@ fn grab(what: &str, args: &Args, only_info: bool) -> Res {
     };
     let (mut files, mut made) = (0, 0);
     for (n, (place, pick)) in places.iter().zip(&picks).enumerate() {
-        let mine = || (0..infos.len()).filter(|&i| pick.skip[i].is_none());
+        let mine = || (0..infos.len()).filter(|&i| pick.skip[i].is_none() && !extras[i]);
         let lacks = mine().any(|i| depots[i].is_none());
         // Redistributables alone are no use without the game, and a language not without its files.
         let usable = mine().any(|i| depots[i].is_some() && (!lacks || infos[i].from == 0));
@@ -560,6 +568,8 @@ fn report(s: &Summary, dir: &Path) {
     eprintln!("{} {line}\n{}", style("1;32", "Done."), dir.display());
 }
 
+const NOT_OWNED: &str = "your account does not own it";
+
 /// Gets whatever the chosen depots still lack (key, manifest) with the account.
 fn complete(
     cm: &mut Option<Cm>,
@@ -609,7 +619,7 @@ fn complete(
     let permits = cm.permits(&asks, branch)?;
     let fetch = |n: usize| {
         let (a, p) = (&asks[n], &permits[n]);
-        let key = lacking[n].1.or(p.key).ok_or("your account does not own it")?;
+        let key = lacking[n].1.or(p.key).ok_or(NOT_OWNED)?;
         if p.code == 0 {
             bail!("Steam does not hand out manifest {}", a.gid);
         }

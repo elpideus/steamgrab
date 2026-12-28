@@ -8,7 +8,7 @@ use crate::http;
 use crate::kv::Kv;
 use crate::pb::{self, Fields, Pb};
 use crate::sys::random_array;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 
 const PROTO: u32 = 0x8000_0000;
@@ -57,6 +57,13 @@ pub fn result_text(code: u64) -> String {
         _ => return format!("Steam error {code}"),
     };
     s.to_string()
+}
+
+pub struct Game {
+    pub id: u32,
+    pub name: String,
+    /// Shared by someone else in the Steam Family.
+    pub family: bool,
 }
 
 /// A manifest the account should fetch.
@@ -344,15 +351,40 @@ impl Cm {
         Ok(out)
     }
 
-    /// Names of the games the account owns.
-    pub fn library(&mut self) -> Res<Vec<(u32, String)>> {
+    /// The games of the account and of its Steam Family, by name.
+    pub fn library(&mut self) -> Res<Vec<Game>> {
+        let mut games = self.owned()?;
+        match self.shared() {
+            Ok(more) => {
+                let own: HashSet<u32> = games.iter().map(|g| g.id).collect();
+                games.extend(more.into_iter().filter(|g| !own.contains(&g.id)));
+            }
+            Err(e) => eprintln!("Steam did not list the games of your family: {}", e.0),
+        }
+        games.sort_by_cached_key(|g| g.name.to_lowercase());
+        Ok(games)
+    }
+
+    fn owned(&mut self) -> Res<Vec<Game>> {
         // Names (2), free games that were played (3) and free licences (5), and
         // not only the games Steam has vetted for profiles (6, on by default).
         let ask = Pb::default().num(1, self.steamid).num(2, 1).num(3, 1).num(5, 1).num(6, 0);
         let r = self.call_ok("Player.GetOwnedGames#1", ask)?;
         let games = Fields(&r).filter(|f| f.id == 2);
-        let mut v: Vec<_> = games.map(|f| (pb::num(f.bytes, 1) as u32, pb::text(f.bytes, 2))).collect();
-        v.sort_by_cached_key(|g| g.1.to_lowercase());
-        Ok(v)
+        Ok(games.map(|f| Game { id: pb::num(f.bytes, 1) as u32, name: pb::text(f.bytes, 2), family: false }).collect())
+    }
+
+    /// What the others in the Steam Family share. Nothing when there is no family.
+    fn shared(&mut self) -> Res<Vec<Game>> {
+        let r = self.call_ok("FamilyGroups.GetFamilyGroupForUser#1", Pb::default().num(1, self.steamid))?;
+        let family = pb::num(&r, 1);
+        if family == 0 {
+            return Ok(Vec::new());
+        }
+        let ask = Pb::default().fixed64(1, family).bytes(5, "english").fixed64(8, self.steamid);
+        let r = self.call_ok("FamilyGroups.GetSharedLibraryApps#1", ask)?;
+        // Some games are listed although they cannot be shared (10).
+        let games = Fields(&r).filter(|f| f.id == 1 && pb::num(f.bytes, 10) == 0);
+        Ok(games.map(|f| Game { id: pb::num(f.bytes, 1) as u32, name: pb::text(f.bytes, 6), family: true }).collect())
     }
 }
