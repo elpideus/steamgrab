@@ -16,7 +16,7 @@ use crate::ui::Bar;
 use codec::Aes;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::net::{Shutdown, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex};
@@ -638,7 +638,7 @@ impl<'a> Engine<'a> {
             // Nobody has to wait for replies that are no longer needed.
             for l in &self.lines {
                 if let Some(s) = &*l.socket.lock().unwrap() {
-                    let _ = s.shutdown(Shutdown::Both);
+                    crate::sys::hang_up(s);
                 }
             }
             bar.clear();

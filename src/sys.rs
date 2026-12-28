@@ -61,6 +61,7 @@ unsafe extern "system" {
     fn GetStdHandle(n: u32) -> isize;
     fn GetConsoleMode(h: isize, mode: *mut u32) -> i32;
     fn SetConsoleMode(h: isize, mode: u32) -> i32;
+    fn CancelIoEx(h: isize, operation: *mut std::ffi::c_void) -> i32;
 }
 
 #[cfg(windows)]
@@ -109,6 +110,19 @@ pub fn ask(prompt: &str, secret: bool) -> Option<String> {
     n.ok().filter(|&n| n > 0)?;
     s.truncate(s.trim_end_matches(['\r', '\n']).len());
     Some(s)
+}
+
+/// Closes a connection that another thread may be waiting on, and wakes that thread.
+pub fn hang_up(s: &std::net::TcpStream) {
+    let _ = s.shutdown(std::net::Shutdown::Both);
+    // Elsewhere that is enough. Windows only refuses to wait from now on, and leaves alone
+    // whoever is waiting already.
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        // SAFETY: the socket is open, and a null pointer means all of its operations.
+        unsafe { CancelIoEx(s.as_raw_socket() as isize, std::ptr::null_mut()) };
+    }
 }
 
 /// Lets a file share the data of another one, without copying it. Only some file systems
@@ -223,4 +237,31 @@ pub fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()>
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
     o.open(path)?.write_all(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn hanging_up_wakes_whoever_waits() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        for already_waiting in [true, false] {
+            let mut reader = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+            let _silent = server.accept().unwrap();
+            reader.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let handle = reader.try_clone().unwrap();
+            let start = Instant::now();
+            let waiting = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(if already_waiting { 0 } else { 300 }));
+                let _ = reader.read(&mut [0; 9]);
+            });
+            std::thread::sleep(Duration::from_millis(if already_waiting { 300 } else { 0 }));
+            super::hang_up(&handle);
+            waiting.join().unwrap();
+            assert!(start.elapsed() < Duration::from_secs(5), "{already_waiting}: took {:?}", start.elapsed());
+        }
+    }
 }
