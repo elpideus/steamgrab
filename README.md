@@ -42,8 +42,8 @@ owns it, whether it starts from your library or from a cartridge.
 Tips for a stick of your own:
 
 - Format it as **exFAT**. Windows and Linux both read it, and unlike FAT32 it takes files over 4 GB.
-- Add `--os windows` if the cartridge should also work on Windows PCs. Otherwise SteamGrab on Linux picks
-  the game's Linux version when there is one.
+- SteamGrab picks the version for the computer it runs on by itself. Only when you fill a cartridge on Linux
+  that should work on Windows PCs too, add `--os windows`.
 - To update the game later, run the same command again with the stick plugged in.
 
 ## Download
@@ -88,7 +88,6 @@ command again.
 | Command | What it does |
 | --- | --- |
 | `steamgrab <game>` | Downloads a game: part of its name, its app id, or its link in the Steam store |
-| `steamgrab <file or folder>` | Downloads from a [bundle](#bundles), without a login |
 | `steamgrab info <game>` | Shows what a game consists of, without downloading it |
 | `steamgrab list [text]` | Lists your games, or those whose name contains the text |
 | `steamgrab login [user]` | Logs in with a QR code, or with a password and Steam Guard |
@@ -115,21 +114,8 @@ command again.
 | `-j`, `--jobs <n>` | Connections. Default: 24 |
 | `--cdn <host>` | Use this content server, for example a LAN cache |
 | `--https` | Fetch the pieces of a game over HTTPS as well. They are checked either way |
-| `--offline` | Do not ask Steam which depots of a bundle fit together |
 
 </details>
-
-## Bundles
-
-SteamGrab also downloads from a lua script with depot keys and its `.manifest` files, exported from your own
-account: as a `.zip`, a folder, or the `.lua` file with the manifests next to it.
-
-```
-steamgrab 12120.zip
-```
-
-This needs no login. If a manifest is missing, SteamGrab gets it with your account. A script that names no
-manifest gets the current version of the game.
 
 ## Good to know
 
@@ -198,7 +184,7 @@ something to improvise.
 | `src/main.rs` | Commands, options and the order of events |
 | `src/download.rs` | Bringing a folder in line with a game: checking, reusing, fetching, writing |
 | `src/cm.rs`, `src/auth.rs` | The connection to Steam, and logging in |
-| `src/app.rs`, `src/manifest.rs`, `src/bundle.rs` | What a game consists of, and which parts to take |
+| `src/app.rs`, `src/manifest.rs` | What a game consists of, and which parts to take |
 | `src/http.rs`, `src/tls.rs` | HTTP with pipelining, and TLS |
 | `src/update.rs` | `steamgrab update` |
 | `codec/` | AES, SHA-1, RSA, zstd, LZMA and deflate |
